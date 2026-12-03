@@ -134,8 +134,10 @@ export default function DailyRecordsPage() {
   const [searchDate, setSearchDate] = useState("");
   const [searchLocation, setSearchLocation] = useState("");
   const [loading, setLoading] = useState(true);
+  const [recordsLoadError, setRecordsLoadError] = useState("");
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [saving, setSaving] = useState(false);
+  const saveInFlight = useRef(false);
   const [editingRecordId, setEditingRecordId] = useState<number | null>(null);
   const [deletingRecordId, setDeletingRecordId] = useState<number | null>(null);
   const [reportPeriod, setReportPeriod] = useState<"daily" | "weekly" | "monthly">("daily");
@@ -181,30 +183,41 @@ export default function DailyRecordsPage() {
   );
 
   const filteredRecords = useMemo(() => {
-    const query = searchText.trim().toLocaleLowerCase();
+    const normalize = (value: unknown) =>
+      String(value ?? "").normalize("NFKC").toLocaleLowerCase().trim().replace(/\s+/g, " ");
+    const query = normalize(searchText);
+    const tokens = query.split(" ").filter(Boolean);
+    const amountTerms = (value: number) => [
+      String(value), value.toFixed(2),
+      value.toLocaleString("en-PH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    ];
+    const referenceTerms = (value: unknown) => {
+      const text = normalize(value);
+      return [text, /^\d+$/.test(text) ? text.replace(/^0+(?=\d)/, "") : text];
+    };
     return records.filter((record) => {
       if (searchDate && String(record.record_date ?? "").slice(0, 10) !== searchDate) return false;
       if (searchLocation && String(record.location_id) !== searchLocation) return false;
       if (!query) return true;
-      const searchable = [
-        record.transaction_no,
+      const searchable = normalize([
+        ...referenceTerms(record.transaction_no),
         record.record_date,
         formatDate(record.record_date),
         record.payee,
         record.employee_name,
-        record.receipt_no,
+        ...referenceTerms(record.receipt_no),
         record.address,
         record.remarks,
         record.locations?.name,
         destinationLabel(record.destination),
         String(record.id),
-        String(getRecordTotal(record)),
+        ...amountTerms(getRecordTotal(record)),
         ...((record.daily_record_items || []).flatMap((item) => [
           item.description,
-          String(item.amount),
+          ...amountTerms(Number(item.amount || 0)),
         ])),
-      ].filter(Boolean).join(" ").toLocaleLowerCase();
-      return searchable.includes(query);
+      ].filter(Boolean).join(" "));
+      return tokens.every((token) => searchable.includes(token));
     });
   }, [records, searchText, searchDate, searchLocation]);
 
@@ -278,11 +291,15 @@ export default function DailyRecordsPage() {
 
   async function loadRecords() {
     setLoading(true);
-
+    setRecordsLoadError("");
     try {
-      const { data, error } = await supabase
-        .from("daily_records")
-        .select(`
+      const pageSize = 200;
+      let from = 0;
+      const allRows: DailyRecord[] = [];
+      while (true) {
+        const { data, error, count } = await supabase
+          .from("daily_records")
+          .select(`
           id,
           transaction_no,
           record_date,
@@ -301,33 +318,28 @@ export default function DailyRecordsPage() {
             amount,
             item_order
           )
-        `)
-        .order("record_date", { ascending: false })
-        .order("id", { ascending: false });
-
-      if (error) {
-        console.error(
-          "Daily Records load error:",
-          JSON.stringify(
-            {
-              message: error.message,
-              code: error.code,
-              details: error.details,
-              hint: error.hint,
-            },
-            null,
-            2
-          )
-        );
-
-        setRecords([]);
-        return;
+        `, { count: "exact" })
+          .order("record_date", { ascending: false })
+          .order("id", { ascending: false })
+          .range(from, from + pageSize - 1);
+        if (error) throw error;
+        const batch = (data || []) as unknown as DailyRecord[];
+        allRows.push(...batch);
+        from += batch.length;
+        if (count !== null && from >= count) break;
+        if (!batch.length) {
+          if (count !== null && from < count) throw new Error("Incomplete record retrieval.");
+          break;
+        }
       }
-
-      setRecords((data || []) as unknown as DailyRecord[]);
+      if (new Set(allRows.map((record) => record.id)).size !== allRows.length) {
+        throw new Error("Records changed during loading. Please refresh.");
+      }
+      setRecords(allRows);
+      return allRows;
     } catch (error) {
       console.error("Daily Records load error:", error);
-      setRecords([]);
+      setRecordsLoadError("Unable to load all Daily Records. Please refresh and try again.");
     } finally {
       setLoading(false);
     }
@@ -463,7 +475,7 @@ export default function DailyRecordsPage() {
   }
 
   async function handleSave() {
-    if (saving) return;
+    if (saving || saveInFlight.current) return;
 
     setSaveMessage("");
     setSaveMessageType("info");
@@ -579,6 +591,7 @@ export default function DailyRecordsPage() {
       }
     }
 
+    saveInFlight.current = true;
     setSaving(true);
     try {
       const {
@@ -656,7 +669,8 @@ export default function DailyRecordsPage() {
         }
       }
 
-      await loadRecords();
+      const refreshedRecords = await loadRecords();
+      const visibleAfterSave = refreshedRecords?.some((record) => record.id === savedRecord.id) ?? false;
       setEditingRecordId(null);
       setDate(getManilaDate());
       setPayee("");
@@ -673,7 +687,13 @@ export default function DailyRecordsPage() {
       if (attachmentInputRef.current) attachmentInputRef.current.value = "";
 
       const actionWord = wasEditing ? "updated" : "saved";
-      if (uploadErrors.length > 0) {
+      if (!visibleAfterSave) {
+        setSaveMessage(
+          `Daily Record ${savedRecord.transaction_no} was ${actionWord} and verified in the database, but could not be confirmed in the refreshed list. Refresh and clear search filters before encoding again. ` +
+          (uploadErrors.length ? `Attachment failures: ${uploadErrors.join(" ")}` : `${uploadedCount} attachment(s) uploaded.`)
+        );
+        setSaveMessageType("error");
+      } else if (uploadErrors.length > 0) {
         setSaveMessage(
           `Daily Record ${savedRecord.transaction_no} was ${actionWord}. ` +
             `${uploadedCount} of ${filesToUpload.length} attachment(s) uploaded. ` +
@@ -683,8 +703,8 @@ export default function DailyRecordsPage() {
       } else {
         setSaveMessage(
           filesToUpload.length > 0
-            ? `Daily Record ${savedRecord.transaction_no} ${actionWord} successfully. All ${uploadedCount} attachment(s) uploaded.`
-            : `Daily Record ${savedRecord.transaction_no} ${actionWord} successfully.`
+            ? `Daily Record ${savedRecord.transaction_no} ${actionWord} successfully (database verified). All ${uploadedCount} attachment(s) uploaded.`
+            : `Daily Record ${savedRecord.transaction_no} ${actionWord} successfully (database verified).`
         );
         setSaveMessageType("success");
       }
@@ -695,6 +715,7 @@ export default function DailyRecordsPage() {
       );
       setSaveMessageType("error");
     } finally {
+      saveInFlight.current = false;
       setSaving(false);
     }
   }
@@ -928,7 +949,7 @@ export default function DailyRecordsPage() {
       }
 
       const summaryHeaders = [
-        "Transaction No.",
+        "Report No.",
         "Date",
         "Payee",
         "Employee Name",
@@ -938,11 +959,12 @@ export default function DailyRecordsPage() {
         "Destination",
         "Remarks",
         "Total Amount",
+        "Original Transaction No.",
         "Item Count",
       ];
 
       const detailHeaders = [
-        "Transaction No.",
+        "Report No.",
         "Date",
         "Payee",
         "Employee Name",
@@ -953,10 +975,12 @@ export default function DailyRecordsPage() {
         "Item Description",
         "Amount",
         "Remarks",
+        "Original Transaction No.",
       ];
 
       const summaryRows: (string | number)[][] = filtered
-        .map((record) => ({
+        .map((record, index) => ({
+          reportNo: String(index + 1).padStart(4, "0"),
           transactionNo: formatTransactionNo(record.transaction_no),
           date: formatExcelDate(record.record_date),
           payee: record.payee || "",
@@ -970,7 +994,7 @@ export default function DailyRecordsPage() {
           itemCount: (record.daily_record_items || []).length,
         }))
         .map((record) => [
-          record.transactionNo,
+          record.reportNo,
           record.date,
           record.payee,
           record.employeeName,
@@ -980,16 +1004,17 @@ export default function DailyRecordsPage() {
           record.destination,
           record.remarks,
           record.total,
+          record.transactionNo,
           record.itemCount,
         ]);
 
-      const detailRows: (string | number)[][] = filtered.flatMap((record) => {
+      const detailRows: (string | number)[][] = filtered.flatMap((record, index) => {
         const orderedItems = [...(record.daily_record_items || [])].sort(
           (a, b) => Number(a.item_order) - Number(b.item_order)
         );
 
         return orderedItems.map((item) => [
-          formatTransactionNo(record.transaction_no),
+          String(index + 1).padStart(4, "0"),
           formatExcelDate(record.record_date),
           record.payee || "",
           record.employee_name || "",
@@ -1000,6 +1025,7 @@ export default function DailyRecordsPage() {
           item.description || "",
           Number(item.amount || 0),
           record.remarks || "",
+          formatTransactionNo(record.transaction_no),
         ]);
       });
 
@@ -1159,7 +1185,7 @@ export default function DailyRecordsPage() {
               };
 
               if (columnNumber === amountColumn) {
-                cell.numFmt = '"â‚±"#,##0.00;[Red]-"â‚±"#,##0.00';
+                cell.numFmt = '#,##0.00;[Red]-#,##0.00';
                 cell.alignment = {
                   vertical: "top",
                   horizontal: "right",
@@ -1196,7 +1222,7 @@ export default function DailyRecordsPage() {
             };
 
             if (columnNumber === amountColumn) {
-              cell.numFmt = '"â‚±"#,##0.00;[Red]-"â‚±"#,##0.00';
+              cell.numFmt = '#,##0.00;[Red]-#,##0.00';
               cell.alignment = { horizontal: "right" };
             }
           });
@@ -1246,7 +1272,7 @@ export default function DailyRecordsPage() {
         "Transaction Summary",
         summaryHeaders,
         summaryRows,
-        [18, 16, 25, 25, 18, 26, 36, 24, 32, 18, 13],
+        [18, 16, 25, 25, 18, 26, 36, 24, 32, 18, 22, 13],
         10,
         9,
         summaryTotal,
@@ -1257,7 +1283,7 @@ export default function DailyRecordsPage() {
         "Complete Item Details",
         detailHeaders,
         detailRows,
-        [18, 16, 25, 25, 18, 26, 36, 24, 42, 18, 32],
+        [18, 16, 25, 25, 18, 26, 36, 24, 42, 18, 32, 22],
         10,
         9,
         detailTotal
@@ -1995,7 +2021,7 @@ export default function DailyRecordsPage() {
                   </button>
                 </div>
                 <p className="mt-3 text-xs text-slate-600" aria-live="polite">
-                  Showing {filteredRecords.length} of {records.length} loaded records
+                  {recordsLoadError ? "Record loading failed." : `Showing ${filteredRecords.length} of ${records.length} loaded records`}
                   {(searchText || searchDate || searchLocation) ? " (filtered)" : ""}
                 </p>
               </div>
@@ -2025,6 +2051,12 @@ export default function DailyRecordsPage() {
                       <tr>
                         <td colSpan={13} className="p-10 text-center text-slate-500">
                           Loading Daily Records...
+                        </td>
+                      </tr>
+                    ) : recordsLoadError ? (
+                      <tr>
+                        <td colSpan={13} className="p-10 text-center text-red-700" role="alert">
+                          {recordsLoadError}
                         </td>
                       </tr>
                     ) : filteredRecords.length === 0 ? (

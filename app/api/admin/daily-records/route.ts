@@ -108,6 +108,41 @@ async function verifyAdmin(request: Request) {
   return { ok: true as const, email, profile };
 }
 
+// Verify persisted data before reporting a successful save.
+async function verifySavedRecord(
+  id: number,
+  transactionNo: string,
+  expected: {
+    record_date: string; payee: string; employee_name: string | null;
+    receipt_no: string | null; address: string | null; remarks: string | null;
+    location_id: number; destination: string;
+  },
+  items: { description: string; amount: number }[]
+) {
+  const { data: record, error: recordError } = await supabaseAdmin
+    .from("daily_records")
+    .select("id, transaction_no, record_date, payee, employee_name, receipt_no, address, remarks, location_id, destination")
+    .eq("id", id).maybeSingle();
+  if (recordError || !record) return false;
+  if (String(record.transaction_no) !== String(transactionNo) ||
+      String(record.record_date) !== expected.record_date ||
+      Number(record.location_id) !== expected.location_id ||
+      record.payee !== expected.payee || record.destination !== expected.destination ||
+      (record.employee_name || null) !== expected.employee_name ||
+      (record.receipt_no || null) !== expected.receipt_no ||
+      (record.address || null) !== expected.address ||
+      (record.remarks || null) !== expected.remarks) return false;
+
+  const { data: savedItems, error: itemError } = await supabaseAdmin
+    .from("daily_record_items").select("description, amount, item_order")
+    .eq("daily_record_id", id).order("item_order", { ascending: true });
+  if (itemError || !savedItems || savedItems.length !== items.length) return false;
+  return items.every((item, index) =>
+    savedItems[index].description === item.description &&
+    Number(savedItems[index].amount) === item.amount
+  );
+}
+
 export async function POST(request: Request) {
   try {
     const adminCheck = await verifyAdmin(request);
@@ -271,6 +306,17 @@ export async function POST(request: Request) {
         },
         { status: 500 }
       );
+    }
+
+    if (!(await verifySavedRecord(createdRecord.id, createdRecord.transaction_no, {
+      record_date: recordDate, payee, employee_name: employeeName || null,
+      receipt_no: receiptNo || null, address: address || null, remarks: remarks || null,
+      location_id: locationId, destination,
+    }, items))) {
+      return NextResponse.json({
+        success: false,
+        error: `Daily Record ${createdRecord.transaction_no} may have been saved, but database verification failed. Do not encode it again. Review the existing record before retrying.`,
+      }, { status: 409 });
     }
 
     return NextResponse.json(
@@ -489,6 +535,17 @@ export async function PATCH(request: Request) {
         console.error("Delete removed Daily Record items error:", error);
         return NextResponse.json({ success: false, error: "Record updated, but a removed item could not be deleted. Reload and review the record." }, { status: 500 });
       }
+    }
+
+    if (!(await verifySavedRecord(existingRecord.id, existingRecord.transaction_no, {
+      record_date: recordDate, payee, employee_name: employeeName || null,
+      receipt_no: receiptNo || null, address: address || null, remarks: remarks || null,
+      location_id: locationId, destination,
+    }, items))) {
+      return NextResponse.json({
+        success: false,
+        error: `Daily Record ${existingRecord.transaction_no} may have been saved, but database verification failed. Do not encode it again. Review the existing record before retrying.`,
+      }, { status: 409 });
     }
 
     return NextResponse.json({
